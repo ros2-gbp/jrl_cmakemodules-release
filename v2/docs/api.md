@@ -577,6 +577,7 @@ jrl_export_dependency(
         [PACKAGE_TARGETS <targets>...]
         [EXPECTED_TARGETS <targets>...]
         [MODULE_FILE <path>]
+        [MINIMAL_VERSION <version>]
 )
 ```
 
@@ -604,6 +605,7 @@ are relevant.
 * `PACKAGE_TARGETS`: Imported targets created by `find_package()` that should be tracked (list).
 * `EXPECTED_TARGETS`: The expected targets passed to `jrl_find_package()`. Only used for debugging in generate-dependencies.cmake.
 * `MODULE_FILE`: Absolute path to the Find<Package>.cmake module used, if any.
+* `MINIMAL_VERSION`: Minimal version of the dependency that is accepted.
 
 
 ### Example
@@ -628,7 +630,7 @@ jrl_export_dependency(
 # `<project_name>Config.cmake` file:
 
 if(NOT TARGET MyLib::MyLib)
-    find_dependency(MyLib REQUIRED)
+    find_dependency(MyLib)
 endif()
 ```
 # `jrl_find_package`
@@ -640,6 +642,7 @@ jrl_find_package(
     [COMPONENTS <comp>...]
     [REQUIRED]
     [EXPECTED_TARGETS <target>...]
+    [MINIMAL_VERSION <version>]
 )
 ```
 
@@ -658,6 +661,7 @@ jrl_find_package(
     <PackageName> [<version>] [REQUIRED] [COMPONENTS <components>...] - The same as find_package.
     EXPECTED_TARGETS <target>... - Optional list of targets expected to be imported by find_package().
     If all listed targets already exist (imported by another project for example), find_package() is skipped.
+    MINIMAL_VERSION <version> - Optional lower bound on ${<PackageName>_VERSION}.
 
 
 ### Example
@@ -665,6 +669,7 @@ jrl_find_package(
 jrl_find_package(Eigen 3.3 REQUIRED)
 jrl_find_package(Boost REQUIRED COMPONENTS filesystem system)
 jrl_find_package(Eigen3 CONFIG REQUIRED EXPECTED_TARGETS Eigen3::Eigen)
+jrl_find_package(Catch2 REQUIRED MINIMAL_VERSION 3)
 ```
 # `jrl_print_dependencies_summary`
 
