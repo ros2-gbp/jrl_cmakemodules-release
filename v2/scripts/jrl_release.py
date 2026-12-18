@@ -71,21 +71,25 @@ uv run --no-project jrl_release.py --bump patch --git-commit --git-tag
 | `package.xml` | `<version> and <url>` tag |
 | `pyproject.toml` | `project.version` and `project.urls` |
 | `CHANGELOG.md` | First `## [X.Y.Z]` section (not Unreleased) |
-| `pixi.toml` | `[workspace] version` |
+| `pixi.toml` | `[workspace] version` and `[package] version` (pixi-build) |
 | `pixi.lock` | Regenerated via `pixi list` |
+| `Cargo.toml` | `[package] version` and `[workspace.package] version` |
+| `Cargo.lock` | Regenerated via `cargo update --workspace` |
 | `CITATION.cff` | `version` key |
+| `recipe.yaml` (or `recipe/recipe.yaml`, `.yml`) | `context.version` and `package.version` (conda recipe) |
 | `CMakeLists.txt` | `project(... VERSION X.Y.Z ... HOMEPAGE_URL ...)` |
 | `debian/changelog` | `version = ...` |
 | `conanfile.py` | `version = ...` |
 
-> Requires `pixi` CLI if `pixi.lock` exists in the project root.
+> Requires `pixi` CLI if `pixi.lock` exists in the project root, and `cargo`
+> if `Cargo.lock` does.
 
 ## Meta-packages
 
 ROS meta-packages are handled automatically: every nested directory with a
 `package.xml` is treated like the repository root — the full set of
 supported files (`package.xml`, `pyproject.toml`, `CHANGELOG.md`, `pixi.toml`,
-`CITATION.cff`, `CMakeLists.txt`, `debian/changelog`) is checked there too,
+`Cargo.toml`, `CITATION.cff`, `recipe.yaml`, `CMakeLists.txt`, `debian/changelog`) is checked there too,
 skipping any that don't exist in that nested directory.
 Discovery skips hidden directories (`.git`, `.pixi`, `.venv`, …), git submodules,
 and — honoring your `.gitignore` via `git check-ignore` — ignored dirs like
@@ -93,31 +97,32 @@ and — honoring your `.gitignore` via `git check-ignore` — ignored dirs like
 version to bump version.
 """
 
-import sys
-import re
-import os
 import argparse
 import datetime
 import importlib.metadata
 import json
-import subprocess
+import os
+import re
 import shutil
+import subprocess
+import sys
 import tempfile
-from pathlib import Path
 from abc import ABC, abstractmethod
-from typing import List, Optional, Tuple, Dict
+from collections import Counter
+from pathlib import Path
 
-import tomlkit
 import cmake_parser
-from ruamel.yaml import YAML
-from rich.console import Console
-from rich.table import Table
+import tomlkit
+from packaging.version import InvalidVersion
+from packaging.version import parse as parse_version
 from rich import box
-from rich.prompt import Confirm
-from rich.panel import Panel
+from rich.console import Console
 from rich.markdown import Markdown
+from rich.panel import Panel
+from rich.prompt import Confirm
+from rich.table import Table
 from rich.text import Text
-from packaging.version import parse as parse_version, InvalidVersion
+from ruamel.yaml import YAML
 
 # Ensure UTF-8 output so rich box-drawing and ✓/✗ symbols render on Windows.
 # Prevents UnicodeEncodeError: 'charmap' codec can't encode characters.
@@ -148,7 +153,13 @@ GITHUB_URL = "https://github.com/"
 class VersionNotPresent(Exception):
     """Raised when a file exists but has no version field configured."""
 
-    pass
+
+class VersionDerived(VersionNotPresent):
+    """Raised when a version field refers to another one instead of a value."""
+
+
+class SectionNotPresent(VersionNotPresent):
+    """Raised when the section holding the version field is absent."""
 
 
 class VersionExtractor(ABC):
@@ -167,6 +178,11 @@ class VersionExtractor(ABC):
 
     def check_file_exists(self) -> bool:
         return self.file_path.exists()
+
+    @property
+    def id(self) -> tuple:
+        """Unique identity of the tracked version field."""
+        return (self.file_path,)
 
     @property
     def name(self) -> str:
@@ -218,16 +234,21 @@ class XmlVersionExtractor(VersionExtractor):
             return None
         with open(self.file_path, "r", encoding="utf-8") as f:
             content = f.read()
-        for url in re.findall(r"<url[^>]*>(.*?)</url>", content, re.I):
+        for url in re.findall(r"<url[^>]*>(.*?)</url>", content, re.IGNORECASE):
             if valid_url := self.validate_url(url):
                 return valid_url
         return None
 
 
 class TomlVersionExtractor(VersionExtractor):
-    def __init__(self, file_path: Path, keys: List[str]):
+    def __init__(self, file_path: Path, keys: list[str]):
         super().__init__(file_path)
         self.keys = keys
+
+    @property
+    def id(self) -> tuple:
+        # Several keys can be tracked in the same file (e.g. pixi.toml, Cargo.toml).
+        return (self.file_path, tuple(self.keys))
 
     def get_version(self) -> str:
         with open(self.file_path, "r", encoding="utf-8") as f:
@@ -238,9 +259,18 @@ class TomlVersionExtractor(VersionExtractor):
             if key in value:
                 value = value[key]
             else:
-                raise VersionNotPresent(
-                    f"Key '{'.'.join(self.keys)}' not found in {self.name}"
-                )
+                # A missing section (e.g. no [package] in pixi.toml) is not an issue.
+                error = VersionNotPresent if key == self.keys[-1] else SectionNotPresent
+                raise error(f"Key '{'.'.join(self.keys)}' not found in {self.name}")
+
+        # e.g. pixi-build `[package] version = { workspace = true }`,
+        # or Cargo `version.workspace = true`
+        if isinstance(value, dict) and value.get("workspace") is True:
+            raise VersionDerived("Inherited from workspace.version")
+        if isinstance(value, dict):
+            raise VersionNotPresent(
+                f"Key '{'.'.join(self.keys)}' in {self.name} is not a version string"
+            )
 
         return str(value)
 
@@ -274,11 +304,17 @@ class TomlVersionExtractor(VersionExtractor):
 
 
 class YamlVersionExtractor(VersionExtractor):
-    def __init__(self, file_path: Path, keys: List[str]):
+    def __init__(self, file_path: Path, keys: list[str]):
         super().__init__(file_path)
         self.keys = keys
         self.yaml = YAML()
         self.yaml.preserve_quotes = True
+        # Keep sequences indented under their key, as in conda recipes.
+        self.yaml.indent(mapping=2, sequence=4, offset=2)
+
+    @property
+    def id(self) -> tuple:
+        return (self.file_path, tuple(self.keys))
 
     def get_version(self) -> str:
         with open(self.file_path, "r", encoding="utf-8") as f:
@@ -289,9 +325,13 @@ class YamlVersionExtractor(VersionExtractor):
             if key in value:
                 value = value[key]
             else:
-                raise VersionNotPresent(
-                    f"Key '{'.'.join(self.keys)}' not found in {self.name}"
-                )
+                # A missing section (e.g. no [package] in pixi.toml) is not an issue.
+                error = VersionNotPresent if key == self.keys[-1] else SectionNotPresent
+                raise error(f"Key '{'.'.join(self.keys)}' not found in {self.name}")
+
+        # e.g. conda recipe `package.version: ${{ version }}`
+        if "${{" in str(value):
+            raise VersionDerived(f"Templated: {value}")
 
         return str(value)
 
@@ -321,7 +361,7 @@ class ConanfileVersionExtractor(VersionExtractor):
         content = self.file_path.read_text()
         if not pattern.search(content):
             raise VersionNotPresent(f"Version not found in {self.name}")
-        new_content, count = pattern.subn(
+        new_content, _count = pattern.subn(
             lambda m: f"{m.group(1)}{new_version}{m.group(3)}", content, count=1
         )
         self.file_path.write_text(new_content)
@@ -374,7 +414,7 @@ class CMakeListsVersionExtractor(VersionExtractor):
             if project_version:
                 return project_version
 
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass  # cmake-parser failed, fall back to regex
 
         return self._get_version_regex(content)
@@ -388,7 +428,7 @@ class CMakeListsVersionExtractor(VersionExtractor):
             return self.validate_url(match.group(1))
         return None
 
-    def _get_command_args(self, node) -> List[str]:
+    def _get_command_args(self, node) -> list[str]:
         """Extract arguments from a cmake command node."""
         args = []
         if hasattr(node, "body"):
@@ -503,7 +543,7 @@ class DebianChangelogVersionExtractor(VersionExtractor):
         # Grab the raw full version string to parse its suffix before reading full file
         try:
             current_full_version = self._get_raw_full_version()
-        except Exception:
+        except Exception:  # noqa: BLE001
             current_full_version = ""
 
         with open(self.file_path, "r", encoding="utf-8") as f:
@@ -584,7 +624,7 @@ class ChangelogVersionExtractor(VersionExtractor):
         with open(self.file_path, "r", encoding="utf-8") as f:
             content = f.read()
 
-        today = datetime.date.today().isoformat()
+        today = datetime.date.today().isoformat()  # noqa: DTZ011
 
         # Insert new release section
 
@@ -639,6 +679,7 @@ def git_ignored_abs_dirs(repo_dir: Path) -> set:
                 "--directory",
                 "-z",
             ],
+            check=False,
             cwd=repo_dir,
             capture_output=True,
             text=True,
@@ -656,7 +697,7 @@ def git_ignored_abs_dirs(repo_dir: Path) -> set:
     }
 
 
-def drop_git_ignored(root_dir: Path, paths: List[Path]) -> List[Path]:
+def drop_git_ignored(root_dir: Path, paths: list[Path]) -> list[Path]:
     """Drop paths that git ignores, honoring each path's own enclosing repo.
 
     Candidates may live in independent nested git repositories even when
@@ -671,7 +712,7 @@ def drop_git_ignored(root_dir: Path, paths: List[Path]) -> List[Path]:
         return paths
 
     # Group candidates by the git repo top-level that contains them.
-    groups: Dict[Path, List[Path]] = {}
+    groups: dict[Path, list[Path]] = {}
     for p in paths:
         ok, top = run_git_command(["rev-parse", "--show-toplevel"], p.parent)
         if not ok or not top:
@@ -684,6 +725,7 @@ def drop_git_ignored(root_dir: Path, paths: List[Path]) -> List[Path]:
         try:
             result = subprocess.run(
                 ["git", "check-ignore", "-z", "--stdin"],
+                check=False,
                 cwd=top_path,
                 input="\0".join(rel) + "\0",
                 capture_output=True,
@@ -723,7 +765,7 @@ def git_submodule_dirs(root_dir: Path) -> set:
     return dirs
 
 
-def drop_submodules(root_dir: Path, paths: List[Path]) -> List[Path]:
+def drop_submodules(root_dir: Path, paths: list[Path]) -> list[Path]:
     """Drop paths inside git submodules (they are versioned independently)."""
     if not paths:
         return paths
@@ -739,7 +781,7 @@ def drop_submodules(root_dir: Path, paths: List[Path]) -> List[Path]:
     return kept
 
 
-def discover_package_roots(root_dir: Path) -> List[Path]:
+def discover_package_roots(root_dir: Path) -> list[Path]:
     """Discover nested ROS package roots (dirs with a package.xml, root excluded).
 
     Skips hidden directories (.git, .pixi, ...), git submodules, and — inside a
@@ -775,21 +817,42 @@ def discover_package_roots(root_dir: Path) -> List[Path]:
     return sorted({package_xml.parent for package_xml in candidates})
 
 
-def build_root_checks(root_dir: Path) -> List[VersionExtractor]:
+def find_recipe(root_dir: Path) -> Path:
+    """Conda recipe at the first location pixi-build searches (default: recipe.yaml)."""
+    candidates = [
+        root_dir / name
+        for name in (
+            "recipe.yaml",
+            "recipe.yml",
+            "recipe/recipe.yaml",
+            "recipe/recipe.yml",
+        )
+    ]
+    return next((path for path in candidates if path.exists()), candidates[0])
+
+
+def build_root_checks(root_dir: Path) -> list[VersionExtractor]:
     """Build the version extractors tracked at the repository root."""
     return [
         XmlVersionExtractor(root_dir / "package.xml"),
         TomlVersionExtractor(root_dir / "pyproject.toml", ["project", "version"]),
         ChangelogVersionExtractor(root_dir / "CHANGELOG.md", r""),
         TomlVersionExtractor(root_dir / "pixi.toml", ["workspace", "version"]),
+        TomlVersionExtractor(root_dir / "pixi.toml", ["package", "version"]),
+        TomlVersionExtractor(root_dir / "Cargo.toml", ["package", "version"]),
+        TomlVersionExtractor(
+            root_dir / "Cargo.toml", ["workspace", "package", "version"]
+        ),
         YamlVersionExtractor(root_dir / "CITATION.cff", ["version"]),
+        YamlVersionExtractor(find_recipe(root_dir), ["context", "version"]),
+        YamlVersionExtractor(find_recipe(root_dir), ["package", "version"]),
         CMakeListsVersionExtractor(root_dir / "CMakeLists.txt"),
         DebianChangelogVersionExtractor(root_dir / "debian/changelog"),
         ConanfileVersionExtractor(root_dir / "conanfile.py"),
     ]
 
 
-def collect_version_checks(root_dir: Path) -> List[VersionExtractor]:
+def collect_version_checks(root_dir: Path) -> list[VersionExtractor]:
     """Root checks plus the same set of checks for each nested package.
 
     Each nested package is treated exactly like the repository root: the same
@@ -797,21 +860,27 @@ def collect_version_checks(root_dir: Path) -> List[VersionExtractor]:
     package directory are simply skipped (VersionExtractor.check_file_exists()).
     """
     checks = list(build_root_checks(root_dir))
-    seen_paths = {check.file_path for check in checks}
+    seen_ids = {check.id for check in checks}
 
     for package_root in discover_package_roots(root_dir):
         for check in build_root_checks(package_root):
-            if check.file_path in seen_paths:
+            if check.id in seen_ids:
                 continue
             checks.append(check)
-            seen_paths.add(check.file_path)
+            seen_ids.add(check.id)
 
     # Label nested files by their relative path so identical basenames stay distinct.
+    checks_per_file = Counter(check.file_path for check in checks)
     for check in checks:
         try:
             check.label = str(check.file_path.relative_to(root_dir))
         except ValueError:
             check.label = check.file_path.name
+        # A file tracking several version fields (e.g. pixi.toml, Cargo.toml,
+        # recipe.yaml) gets its table appended so each field stays distinct.
+        if checks_per_file[check.file_path] > 1:
+            section = ".".join(check.keys[:-1])
+            check.label += f" ({section})"  # [...] would be rich markup
 
     return checks
 
@@ -826,7 +895,7 @@ def validate_semver(version: str) -> str:
         )
 
 
-def parse_semver(version: str) -> Tuple[int, int, int]:
+def parse_semver(version: str) -> tuple[int, int, int]:
     """Parse a semantic version string into major, minor, patch components."""
     match = re.match(r"^(\d+)\.(\d+)\.(\d+)$", version.strip())
     if not match:
@@ -849,23 +918,23 @@ def bump_version(version: str, bump_type: str) -> str:
 
 
 def collect_versions(
-    checks: List[VersionExtractor],
-) -> Tuple[set, List[str]]:
+    checks: list[VersionExtractor],
+) -> tuple[set, list[str]]:
     """Collect distinct versions and parse errors across all files. No console output."""
     versions: set = set()
-    errors: List[str] = []
+    errors: list[str] = []
     for check in checks:
         if check.check_file_exists():
             try:
                 versions.add(check.get_version())
             except VersionNotPresent:
                 pass  # file exists but has no version configured; skip
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 errors.append(f"{check.label}: {e}")
     return versions, errors
 
 
-def report_version_problems(versions: set, errors: List[str]) -> None:
+def report_version_problems(versions: set, errors: list[str]) -> None:
     """Print parse warnings and version-mismatch errors from collect_versions()."""
     if errors:
         console.print(
@@ -888,7 +957,7 @@ def report_version_problems(versions: set, errors: List[str]) -> None:
         )
 
 
-def get_current_version(checks: List[VersionExtractor]) -> Optional[str]:
+def get_current_version(checks: list[VersionExtractor]) -> str | None:
     """Consensus version across all files, reporting any problems."""
     versions, errors = collect_versions(checks)
     report_version_problems(versions, errors)
@@ -896,7 +965,7 @@ def get_current_version(checks: List[VersionExtractor]) -> Optional[str]:
 
 
 def infer_change_type(
-    old_version: str, new_version: str, bump_type: Optional[str] = None
+    old_version: str, new_version: str, bump_type: str | None = None
 ) -> str:
     """Infer change type label (major/minor/patch/custom)."""
     if bump_type in {"major", "minor", "patch"}:
@@ -918,7 +987,7 @@ def infer_change_type(
 
 
 def show_version_diff(
-    old_version: str, new_version: str, bump_type: Optional[str] = None
+    old_version: str, new_version: str, bump_type: str | None = None
 ) -> None:
     """Display a visual diff between old and new versions."""
     old_parts = old_version.split(".")
@@ -1008,11 +1077,12 @@ def validate_version_progression(
         console.print()
 
 
-def run_git_command(args: List[str], cwd: Path) -> Tuple[bool, str]:
+def run_git_command(args: list[str], cwd: Path) -> tuple[bool, str]:
     """Run a git command and return (success, output)."""
     try:
         result = subprocess.run(
             ["git"] + args,
+            check=False,
             cwd=cwd,
             capture_output=True,
             text=True,
@@ -1030,8 +1100,8 @@ def git_commit_version(
     root_dir: Path,
     version: str,
     auto_confirm: bool,
-    custom_message: Optional[str] = None,
-    files_to_stage: Optional[List[str]] = None,
+    custom_message: str | None = None,
+    files_to_stage: list[str] | None = None,
 ) -> bool:
     """Commit version changes to git."""
     success, _ = run_git_command(["rev-parse", "--git-dir"], root_dir)
@@ -1085,10 +1155,10 @@ def git_tag_version(
     root_dir: Path,
     version: str,
     auto_confirm: bool,
-    custom_tag_name: Optional[str] = None,
-    custom_tag_message: Optional[str] = None,
+    custom_tag_name: str | None = None,
+    custom_tag_message: str | None = None,
     sign: bool = False,
-) -> Tuple[bool, str]:
+) -> tuple[bool, str]:
     """Create a git tag for the version.
 
     When ``sign`` is True the tag is GPG-signed (``git tag -s``); otherwise an
@@ -1178,7 +1248,9 @@ def git_archive(
             archive_name,
         ]
         console.print(f"[{STYLE_MUTED}]$ {' '.join(call)}")
-        result = subprocess.run(call, cwd=root_dir, capture_output=True, text=True)
+        result = subprocess.run(
+            call, check=False, cwd=root_dir, capture_output=True, text=True
+        )
         if result.returncode != 0:
             console.print(
                 f"[{STYLE_ERROR}]Failed to sign archive: {result.stderr}[/{STYLE_ERROR}]"
@@ -1195,7 +1267,7 @@ def gh_release(
     archive_name: str | None = None,
     sign: bool = False,
     dry_run: bool = False,
-) -> Tuple[bool, str]:
+) -> tuple[bool, str]:
     """Create a github release and return (success, output)."""
 
     title = f"Release v{target_version}"
@@ -1207,7 +1279,7 @@ def gh_release(
     if changelog.is_file():
         notes = changelog.read_text().split("\n## ")
         if len(notes) >= 3:  # 0: header, 1: unreleased, 2: latest
-            today = datetime.date.today().isoformat()
+            today = datetime.date.today().isoformat()  # noqa: DTZ011
             call = [
                 *call,
                 "--notes",
@@ -1234,7 +1306,9 @@ def gh_release(
 
     console.print(f"[{STYLE_MUTED}]$ {print_call}")
     try:
-        result = subprocess.run(call, cwd=root_dir, capture_output=True, text=True)
+        result = subprocess.run(
+            call, check=False, cwd=root_dir, capture_output=True, text=True
+        )
         if result.returncode != 0:
             return False, result.stderr.strip()
         return True, result.stdout.strip()
@@ -1242,84 +1316,145 @@ def gh_release(
         return False, e.stderr or ""
 
 
-def update_pixi_lock(root_dir: Path, dry_run: bool = False) -> Optional[str]:
-    """Update pixi.lock file by running 'pixi list'.
+def update_lock_file(
+    root_dir: Path,
+    lock_name: str,
+    command: list[str],
+    install_url: str,
+    dry_run: bool = False,
+    backups: dict[Path, Path] | None = None,
+) -> str | None:
+    """Regenerate a lock file by running `command` in root_dir.
 
-    Returns the path to pixi.lock if updated, None otherwise.
+    The lock file is added to `backups` before being rewritten, so a later
+    failure restores it. Returns the path to the lock file if it exists (and
+    so is, or in dry run would be, regenerated), None otherwise.
     """
-    pixi_lock_path = root_dir / "pixi.lock"
+    lock_path = root_dir / lock_name
+    tool = command[0]
+    cmd_str = " ".join(command)
 
-    if not pixi_lock_path.exists():
+    if not lock_path.exists():
         return None
 
     if dry_run:
-        return None
+        return str(lock_path)
+
+    if backups is not None:
+        backup_file(backups, lock_path)
 
     console.print(
-        f"[{STYLE_INFO}]Running 'pixi list' to update pixi.lock...[/{STYLE_INFO}]"
+        f"[{STYLE_INFO}]Running '{cmd_str}' to update {lock_name}...[/{STYLE_INFO}]"
     )
     try:
         result = subprocess.run(
-            ["pixi", "list"],
+            command,
+            check=False,
             cwd=root_dir,
             timeout=60,
         )
 
         if result.returncode != 0:
             console.print(
-                f"[{STYLE_ERROR}]Error: 'pixi list' returned non-zero exit code: {result.returncode}[/{STYLE_ERROR}]"
+                f"[{STYLE_ERROR}]Error: '{cmd_str}' returned non-zero exit code: {result.returncode}[/{STYLE_ERROR}]"
             )
             console.print(
-                f"[{STYLE_ERROR}]Failed to update pixi.lock. Please ensure 'pixi' is installed.[/{STYLE_ERROR}]"
+                f"[{STYLE_ERROR}]Failed to update {lock_name}. Please ensure '{tool}' is installed.[/{STYLE_ERROR}]"
             )
-            raise RuntimeError(f"'pixi list' failed with exit code {result.returncode}")
+            raise RuntimeError(f"'{cmd_str}' failed with exit code {result.returncode}")
 
     except subprocess.TimeoutExpired:
         console.print(
-            f"[{STYLE_ERROR}]Error: 'pixi list' command timed out[/{STYLE_ERROR}]"
+            f"[{STYLE_ERROR}]Error: '{cmd_str}' command timed out[/{STYLE_ERROR}]"
         )
-        raise RuntimeError("'pixi list' command timed out after 30 seconds")
+        raise RuntimeError(f"'{cmd_str}' command timed out after 60 seconds")
     except FileNotFoundError:
-        console.print(f"[{STYLE_ERROR}]Error: 'pixi' command not found[/{STYLE_ERROR}]")
         console.print(
-            f"[{STYLE_ERROR}]pixi.lock exists but 'pixi' executable is not available.[/{STYLE_ERROR}]"
+            f"[{STYLE_ERROR}]Error: '{tool}' command not found[/{STYLE_ERROR}]"
         )
         console.print(
-            f"[{STYLE_INFO}]Please install pixi: https://pixi.sh[/{STYLE_INFO}]"
+            f"[{STYLE_ERROR}]{lock_name} exists but '{tool}' executable is not available.[/{STYLE_ERROR}]"
         )
-        raise RuntimeError("'pixi' executable not found. Install from https://pixi.sh")
+        console.print(
+            f"[{STYLE_INFO}]Please install {tool}: {install_url}[/{STYLE_INFO}]"
+        )
+        raise RuntimeError(f"'{tool}' executable not found. Install from {install_url}")
     except Exception as e:
         console.print(
-            f"[{STYLE_ERROR}]Error: Failed to run 'pixi list': {e}[/{STYLE_ERROR}]"
+            f"[{STYLE_ERROR}]Error: Failed to run '{cmd_str}': {e}[/{STYLE_ERROR}]"
         )
-        raise RuntimeError(f"Failed to run 'pixi list': {e}") from e
+        raise RuntimeError(f"Failed to run '{cmd_str}': {e}") from e
 
     console.print(
-        f"[{STYLE_SUCCESS}]✓ Updated pixi.lock via 'pixi list'[/{STYLE_SUCCESS}]"
+        f"[{STYLE_SUCCESS}]✓ Updated {lock_name} via '{cmd_str}'[/{STYLE_SUCCESS}]"
     )
 
-    return str(pixi_lock_path)
+    return str(lock_path)
 
 
-def create_backups(file_paths: List[Path]) -> Dict[Path, Path]:
+def update_pixi_lock(
+    root_dir: Path,
+    dry_run: bool = False,
+    backups: dict[Path, Path] | None = None,
+) -> str | None:
+    """Update pixi.lock file by running 'pixi list'.
+
+    Returns the path to pixi.lock if it exists, None otherwise.
+    """
+    return update_lock_file(
+        root_dir, "pixi.lock", ["pixi", "list"], "https://pixi.sh", dry_run, backups
+    )
+
+
+def update_cargo_lock(
+    root_dir: Path,
+    dry_run: bool = False,
+    backups: dict[Path, Path] | None = None,
+) -> str | None:
+    """Update Cargo.lock file by running 'cargo update --workspace'.
+
+    Only the workspace crates' own versions are refreshed, not dependencies.
+    Returns the path to Cargo.lock if it exists, None otherwise.
+    """
+    return update_lock_file(
+        root_dir,
+        "Cargo.lock",
+        ["cargo", "update", "--workspace"],
+        "https://rustup.rs",
+        dry_run,
+        backups,
+    )
+
+
+def create_backups(file_paths: list[Path]) -> dict[Path, Path]:
     """Create backup copies of files in a temporary directory.
 
     Returns a mapping of original paths to backup paths.
     """
-    backups = {}
-    temp_dir = Path(tempfile.mkdtemp(prefix="release_backup_"))
-
-    # Index-prefix the name so files sharing a basename don't collide.
-    for index, file_path in enumerate(file_paths):
-        if file_path.exists():
-            backup_path = temp_dir / f"{index:04d}_{file_path.name}"
-            shutil.copy2(file_path, backup_path)
-            backups[file_path] = backup_path
-
+    backups: dict[Path, Path] = {}
+    for file_path in file_paths:
+        backup_file(backups, file_path)
     return backups
 
 
-def restore_backups(backups: Dict[Path, Path]) -> None:
+def backup_file(backups: dict[Path, Path], file_path: Path) -> None:
+    """Add a backup copy of file_path to backups (no-op if missing or already there)."""
+    # Deduplicate: a file may carry several tracked version fields.
+    if file_path in backups or not file_path.exists():
+        return
+
+    if backups:
+        temp_dir = next(iter(backups.values())).parent
+    else:
+        temp_dir = Path(tempfile.mkdtemp(prefix="release_backup_"))
+
+    # Index-prefix the name so files sharing a basename don't collide.
+    backup_path = temp_dir / f"{len(backups):04d}_{file_path.name}"
+    shutil.copy2(file_path, backup_path)
+    backups[file_path] = backup_path
+
+
+def restore_backups(backups: dict[Path, Path]) -> None:
     """Restore files from backups and cleanup temporary directory."""
     if not backups:
         return
@@ -1336,7 +1471,7 @@ def restore_backups(backups: Dict[Path, Path]) -> None:
         shutil.rmtree(temp_dir)
 
 
-def cleanup_backups(backups: Dict[Path, Path]) -> None:
+def cleanup_backups(backups: dict[Path, Path]) -> None:
     """Remove backup files without restoring."""
     if not backups:
         return
@@ -1352,7 +1487,7 @@ def cleanup_backups(backups: Dict[Path, Path]) -> None:
         shutil.rmtree(temp_dir)
 
 
-def list_version_files(checks: List[VersionExtractor]) -> None:
+def list_version_files(checks: list[VersionExtractor]) -> None:
     """List all files that are checked for versions."""
     table = Table(title="Version Files", box=box.ROUNDED)
     table.add_column("File", style="cyan")
@@ -1373,7 +1508,7 @@ def list_version_files(checks: List[VersionExtractor]) -> None:
     sys.exit(0)
 
 
-def handle_check_version(checks: List[VersionExtractor], args) -> bool:
+def handle_check_version(checks: list[VersionExtractor], args) -> bool:
     """Handle the --check-version command.
 
     Returns True if all files agree on one version, False otherwise.
@@ -1404,10 +1539,15 @@ def handle_check_version(checks: List[VersionExtractor], args) -> bool:
                 result["version"] = version
                 result["status"] = "Found"
                 versions_found.add(version)
+            except SectionNotPresent:
+                continue  # field not used in this file; don't report it
+            except VersionDerived as e:
+                result["status"] = "Derived"
+                result["message"] = str(e)
             except VersionNotPresent as e:
                 result["status"] = "Warning"
                 result["message"] = str(e)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 result["status"] = "Error"
                 result["message"] = str(e)
                 errors = True
@@ -1416,7 +1556,7 @@ def handle_check_version(checks: List[VersionExtractor], args) -> bool:
 
     consensus_version = None
     if len(versions_found) == 1:
-        consensus_version = list(versions_found)[0]
+        consensus_version = next(iter(versions_found))
     elif len(versions_found) > 1:
         errors = True
         consensus_version = "MISMATCH"
@@ -1444,6 +1584,8 @@ def handle_check_version(checks: List[VersionExtractor], args) -> bool:
             status_style = f"[{STYLE_SUCCESS}]Found[/{STYLE_SUCCESS}]"
         elif res["status"] == "Missing":
             status_style = f"[{STYLE_WARNING}]Missing[/{STYLE_WARNING}]"
+        elif res["status"] == "Derived":
+            status_style = f"[{STYLE_MUTED}]Derived[/{STYLE_MUTED}]"
         elif res["status"] == "Warning":
             status_style = f"[{STYLE_WARNING}]Warning[/{STYLE_WARNING}]"
         elif res["status"] == "Error":
@@ -1476,11 +1618,14 @@ def handle_check_version(checks: List[VersionExtractor], args) -> bool:
             errors = True
         else:
             tag_version = args.check_tag.lstrip("v")
-            if consensus_version and consensus_version != "MISMATCH":
-                if consensus_version != tag_version:
-                    tag_check_failed = True
-                    tag_format_is_valid = True
-                    errors = True
+            if (
+                consensus_version
+                and consensus_version != "MISMATCH"
+                and consensus_version != tag_version
+            ):
+                tag_check_failed = True
+                tag_format_is_valid = True
+                errors = True
 
     if errors:
         if len(versions_found) > 1:
@@ -1518,10 +1663,10 @@ def handle_check_version(checks: List[VersionExtractor], args) -> bool:
 
 
 def perform_version_updates(
-    checks: List[VersionExtractor],
+    checks: list[VersionExtractor],
     target_version: str,
     dry_run: bool = False,
-) -> Tuple[List[str], List[str], bool, List[Tuple[str, str, str]]]:
+) -> tuple[list[str], list[str], bool, list[tuple[str, str, str]]]:
     """Apply version updates to all files.
 
     Returns: (updated_files, updated_file_paths, failed, dry_run_rows)
@@ -1530,7 +1675,7 @@ def perform_version_updates(
     updated_files = []
     updated_file_paths = []
     failed = False
-    dry_run_rows: List[Tuple[str, str, str]] = []
+    dry_run_rows: list[tuple[str, str, str]] = []
 
     for check in checks:
         if check.check_file_exists():
@@ -1543,21 +1688,22 @@ def perform_version_updates(
                         old_version = check.get_version()
                     except VersionNotPresent:
                         continue
-                    except Exception:
+                    except Exception:  # noqa: BLE001
                         old_version = "?"
                     check.update_version(target_version)
                     dry_run_rows.append((check.label, old_version, target_version))
                     line = Text()
-                    line.append(f"  {check.label:<28}", style="cyan")
+                    line.append(f"  {check.label:<28} ", style="cyan")
                     line.append(old_version, style=STYLE_OLD_VALUE)
                     line.append("  →  ", style="dim")
                     line.append(target_version, style=STYLE_NEW_VALUE)
                     console.print(line)
                 updated_files.append(check.label)
-                updated_file_paths.append(str(check.file_path))
+                if str(check.file_path) not in updated_file_paths:
+                    updated_file_paths.append(str(check.file_path))
             except VersionNotPresent:
                 pass  # file exists but has no version configured; skip
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 console.print(
                     f"[{STYLE_ERROR}]Failed to update {check.label}: {e}[/{STYLE_ERROR}]"
                 )
@@ -1567,10 +1713,18 @@ def perform_version_updates(
     return updated_files, updated_file_paths, failed, dry_run_rows
 
 
+def print_lock_rows(lock_paths: list[str]) -> None:
+    for lock_path in lock_paths:
+        line = Text()
+        line.append(f"  {Path(lock_path).name:<28}", style="cyan")
+        line.append("regenerated", style="dim")
+        console.print(line)
+
+
 def show_dry_run_panel(
-    dry_run_rows: List[Tuple[str, str, str]],
-    pixi_lock_would_update: bool,
-    git_lines: List[str],
+    dry_run_rows: list[tuple[str, str, str]],
+    lock_paths: list[str],
+    git_lines: list[str],
 ) -> None:
     """Display a unified dry-run preview."""
     console.print(
@@ -1587,11 +1741,7 @@ def show_dry_run_panel(
         line.append("  →  ", style="dim")
         line.append(new, style=STYLE_NEW_VALUE)
         console.print(line)
-    if pixi_lock_would_update:
-        line = Text()
-        line.append(f"  {'pixi.lock':<28}", style="cyan")
-        line.append("regenerated via pixi list", style="dim")
-        console.print(line)
+    print_lock_rows(lock_paths)
 
     if git_lines:
         console.print()
@@ -1603,14 +1753,10 @@ def show_dry_run_panel(
 
 
 def show_result_panel(
-    pixi_lock_updated: bool,
+    lock_paths: list[str],
 ) -> None:
     """Display a polished summary of completed version updates."""
-    if pixi_lock_updated:
-        line = Text()
-        line.append(f"  {'pixi.lock':<28}", style="cyan")
-        line.append("regenerated via pixi list", style="dim")
-        console.print(line)
+    print_lock_rows(lock_paths)
     console.print()
     console.print(
         f"[{STYLE_SUCCESS_STRONG}]✓ Version updated successfully[/{STYLE_SUCCESS_STRONG}]"
@@ -1792,13 +1938,13 @@ def main():
                     f"[{STYLE_ERROR}]Invalid SemVer '{args.update_version}'. strict X.Y.Z required.[/{STYLE_ERROR}]"
                 )
                 sys.exit(1)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             console.print(
                 f"[{STYLE_ERROR}]Error validating version: {e}[/{STYLE_ERROR}]"
             )
             sys.exit(1)
 
-    checks: List[VersionExtractor] = collect_version_checks(root_dir)
+    checks: list[VersionExtractor] = collect_version_checks(root_dir)
 
     if args.list_files:
         if args.output_format == "json":
@@ -1847,9 +1993,7 @@ def main():
         show_version_diff(current_version, new_version_str, args.bump)
         validate_version_progression(current_version, new_version_str, args.bump)
 
-        if args.dry_run:
-            confirmed = True
-        elif args.confirm:
+        if args.dry_run or args.confirm:
             confirmed = True
         else:
             confirmed = Confirm.ask(
@@ -1899,13 +2043,17 @@ def main():
             sys.exit(1)
 
         try:
-            pixi_lock_path = update_pixi_lock(root_dir, args.dry_run)
-            if pixi_lock_path:
-                updated_files.append("pixi.lock")
-                updated_file_paths.append(pixi_lock_path)
+            lock_paths: list[str] = []
+            if lock_path := update_pixi_lock(root_dir, args.dry_run, backups):
+                lock_paths.append(lock_path)
+            if lock_path := update_cargo_lock(root_dir, args.dry_run, backups):
+                lock_paths.append(lock_path)
+            for lock_path in lock_paths:
+                updated_files.append(Path(lock_path).name)
+                updated_file_paths.append(lock_path)
         except RuntimeError as e:
             console.print(
-                f"[{STYLE_ERROR}]Pixi lock update failed: {e}[/{STYLE_ERROR}]"
+                f"[{STYLE_ERROR}]Lock file update failed: {e}[/{STYLE_ERROR}]"
             )
             if backups:
                 console.print(
@@ -1960,9 +2108,7 @@ def main():
             archive_name = f"{project_url.split('/')[-1]}-{target_version}.tar.gz"
 
     if args.dry_run:
-        pixi_lock_would_update = (root_dir / "pixi.lock").exists()
-
-        git_lines: List[str] = []
+        git_lines: list[str] = []
         if args.git_commit is not None:
             custom_message = None if args.git_commit is True else args.git_commit
             commit_message = (
@@ -2017,11 +2163,11 @@ def main():
             )
             git_lines.append(call)
 
-        show_dry_run_panel(dry_run_rows, pixi_lock_would_update, git_lines)
+        show_dry_run_panel(dry_run_rows, lock_paths, git_lines)
         sys.exit(0)
     else:
         if not args.short and args.output_format == "text":
-            show_result_panel(pixi_lock_path is not None)
+            show_result_panel(lock_paths)
 
         # Git operations - only perform if explicitly requested
         if args.git_tag is not None and args.git_commit is None:
