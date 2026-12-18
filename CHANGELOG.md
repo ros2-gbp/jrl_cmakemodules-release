@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-18
+
+- v2: do not force `REQUIRED` and `QUIET` of `jrl_find_package()` on the generated `find_dependency()` calls
+- jrl_release: add support for `context.version` and `package.version` in conda `recipe.yaml`
+- pypa-metadata: Avoid `pypa-metadata.py` crash when the script is run a second time
+- v1: fix deprecation macro for gcc < 13.1 when used along __attribute__ in #902
+- v2: fix deprecation macro for gcc < 13.1 when used along __attribute__ in #906
+- v1: fix deprecation macro for gcc < 13.1 when used along __attribute__
+- jrl_find_package: add `MINIMAL_VERSION <version>` argument to check a lower bound on `<PackageName>_VERSION`
+
+## [2.4.0] - 2026-11-07
+
+- jrl_release: add support for `[package] version` in pixi.toml (pixi-build)
+- jrl_release: add support for Cargo.toml (`[package]` and `[workspace.package]` versions) and Cargo.lock
+- jrl_boostpy_add_stubs: follow $ENV{PYTHONPATH}
+- ROS: don't require nanobind in humble
+
 ## [2.3.0] - 2026-08-21
 
 - jrl_release: add package.xml by @nim65s
@@ -78,13 +95,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 First release
 
 
-[Unreleased]: https://github.com/coal-library/coal/compare/v2.3.0...HEAD
-[2.3.0]: https://github.com/coal-library/coal/compare/v2.2.4...v2.3.0
-[2.2.4]: https://github.com/coal-library/coal/compare/v2.2.3...v2.2.4
-[2.2.3]: https://github.com/coal-library/coal/compare/v2.2.2...v2.2.3
-[2.2.2]: https://github.com/coal-library/coal/compare/v2.2.1...v2.2.2
-[2.2.1]: https://github.com/coal-library/coal/compare/v2.2.0...v2.2.1
-[2.2.0]: https://github.com/coal-library/coal/compare/v2.1.0...v2.2.0
+[Unreleased]: https://github.com/jrl-umi3218/jrl-cmakemodules/compare/v2.5.0...HEAD
+[2.5.0]: https://github.com/jrl-umi3218/jrl-cmakemodules/compare/v2.4.0...v2.5.0
+[2.4.0]: https://github.com/jrl-umi3218/jrl-cmakemodules/compare/v2.3.0...v2.4.0
+[2.3.0]: https://github.com/jrl-umi3218/jrl-cmakemodules/compare/v2.2.4...v2.3.0
+[2.2.4]: https://github.com/jrl-umi3218/jrl-cmakemodules/compare/v2.2.3...v2.2.4
+[2.2.3]: https://github.com/jrl-umi3218/jrl-cmakemodules/compare/v2.2.2...v2.2.3
+[2.2.2]: https://github.com/jrl-umi3218/jrl-cmakemodules/compare/v2.2.1...v2.2.2
+[2.2.1]: https://github.com/jrl-umi3218/jrl-cmakemodules/compare/v2.2.0...v2.2.1
+[2.2.0]: https://github.com/jrl-umi3218/jrl-cmakemodules/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/jrl-umi3218/jrl-cmakemodules/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/jrl-umi3218/jrl-cmakemodules/compare/v1.1.2...v2.0.0
 [1.1.2]: https://github.com/jrl-umi3218/jrl-cmakemodules/compare/v1.1.1...v1.1.2
