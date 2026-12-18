@@ -1,4 +1,4 @@
-From 63452b3aa471ac9ef0c48053650c3df54680e7db Mon Sep 17 00:00:00 2001
+From 071cba120069a67346026c08f23a89247d50f032 Mon Sep 17 00:00:00 2001
 From: Guilhem Saurel <guilhem.saurel@laas.fr>
 Date: Thu, 6 Nov 2025 16:50:49 +0100
 Subject: [PATCH] dont build doc by default
@@ -22,5 +22,5 @@ index fb0a46abc6..08b22cd30a 100644
    INSTALL_DOCUMENTATION
    "Install the documentation."
 -- 
-2.55.0
+2.56.1
 
